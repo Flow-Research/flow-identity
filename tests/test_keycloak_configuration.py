@@ -310,6 +310,35 @@ class KeycloakConfigurationTests(unittest.TestCase):
             )
         )
 
+    def test_device_flow_is_confined_to_device_cli_client(self):
+        clients = {c["clientId"]: c for c in config.realm()["clients"]}
+        self.assertIn("flow-device-cli", clients)
+        for cid, client in clients.items():
+            expected = "true" if cid == "flow-device-cli" else "false"
+            self.assertEqual(client["attributes"]["oauth2.device.authorization.grant.enabled"], expected)
+        device = clients["flow-device-cli"]
+        self.assertTrue(device["publicClient"])
+        self.assertTrue(device["consentRequired"])
+        self.assertFalse(device["standardFlowEnabled"])
+        self.assertFalse(device["directAccessGrantsEnabled"])
+        self.assertEqual(device["optionalClientScopes"], ["workstream:access", "workstream-api-audience"])
+
+    def test_passkeys_require_discoverable_credentials_and_user_verification(self):
+        realm = config.realm()
+        self.assertEqual(realm["webAuthnPolicyPasswordlessRequireResidentKey"], "Yes")
+        self.assertEqual(realm["webAuthnPolicyPasswordlessUserVerificationRequirement"], "required")
+        self.assertEqual(realm["webAuthnPolicyPasswordlessRpId"], "identity.flowresearch.tech")
+
+    def test_social_broker_never_trusts_unverified_email_or_stores_tokens(self):
+        for provider in ("google", "github"):
+            idp = config.social_broker_provider(provider, provider, "client-123")
+            self.assertFalse(idp["trustEmail"])
+            self.assertFalse(idp["storeToken"])
+            self.assertEqual(idp["firstBrokerLoginFlowAlias"], "first broker login")
+            self.assertNotIn("clientSecret", idp["config"])
+        with self.assertRaises(ValueError):
+            config.social_broker_provider("evil", "facebook", "client-123")
+
 
 if __name__ == "__main__":
     unittest.main()

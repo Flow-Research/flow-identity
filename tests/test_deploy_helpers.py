@@ -41,10 +41,12 @@ class DeployHelperTests(unittest.TestCase):
     def test_compose_and_caddyfile_stay_loopback_only(self):
         compose = (ROOT / "deploy/compose.yml").read_text(encoding="utf-8")
         self.assertIn("127.0.0.1:18443:8443", compose)
+        self.assertIn("127.0.0.1:18080:18080", compose)
         self.assertIn("read_only: true", compose)
-        self.assertNotIn("workstream", compose.lower())
+        self.assertNotIn("WORKSTREAM_DATABASE_URL", compose)
         caddy = (ROOT / "deploy/Caddyfile").read_text(encoding="utf-8")
         self.assertIn("https://127.0.0.1:18443", caddy)
+        self.assertIn("http://127.0.0.1:18080", caddy)
         self.assertIn("respond @registration 404", caddy)
         self.assertNotIn("WORKSTREAM_PUBLIC_HOSTNAME", caddy)
 

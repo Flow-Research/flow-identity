@@ -103,6 +103,54 @@ def direct_api_client() -> dict:
     return client
 
 
+def device_cli_client(client_id: str = "flow-device-cli") -> dict:
+    """Enable RFC 8628 Device Authorization Grant for headless CLIs and local skills."""
+    if not client_id or any(c.isspace() for c in client_id):
+        raise ValueError("Device client ID must be non-empty without whitespace")
+    client = restricted_client(client_id)
+    client.update(
+        publicClient=True,
+        consentRequired=True,
+        optionalClientScopes=[ACCESS_SCOPE, "workstream-api-audience"],
+    )
+    client["attributes"]["oauth2.device.authorization.grant.enabled"] = "true"
+    return client
+
+
+def passkey_policy(rp_id: str = "identity.flowresearch.tech") -> dict:
+    """Configure Keycloak 26 discoverable WebAuthn passkeys with user verification."""
+    return {
+        "webAuthnPolicyPasswordlessRpEntityName": "Flow Identity",
+        "webAuthnPolicyPasswordlessRpId": rp_id,
+        "webAuthnPolicyPasswordlessSignatureAlgorithms": ["ES256", "RS256"],
+        "webAuthnPolicyPasswordlessRequireResidentKey": "Yes",
+        "webAuthnPolicyPasswordlessUserVerificationRequirement": "required",
+        "webAuthnPolicyPasswordlessAvoidSameAuthenticatorRegister": True,
+    }
+
+
+def social_broker_provider(alias: str, provider_id: str, client_id: str) -> dict:
+    """Render a secret-free Google/GitHub IdP broker config; never store raw OAuth tokens."""
+    if provider_id not in {"google", "github"}:
+        raise ValueError("Supported V1 social brokers are google and github")
+    if not alias or not client_id:
+        raise ValueError("Broker alias and client ID are required")
+    return {
+        "alias": alias,
+        "providerId": provider_id,
+        "enabled": True,
+        "trustEmail": False,
+        "storeToken": False,
+        "addReadTokenRoleOnCreate": False,
+        "linkOnly": False,
+        "firstBrokerLoginFlowAlias": "first broker login",
+        "config": {
+            "clientId": client_id,
+            "syncMode": "IMPORT",
+        },
+    }
+
+
 def exchange_policy() -> tuple[dict, dict]:
     """Select only the administratively marked requester and enforce source claims."""
     profile = {
@@ -185,6 +233,7 @@ def realm() -> dict:
         "ssoSessionIdleTimeout": 1800, "ssoSessionMaxLifespan": 28800,
         "accessTokenLifespan": 300, "revokeRefreshToken": True, "refreshTokenMaxReuse": 0,
         **persistent_connection_settings(),
+        **passkey_policy(),
         "defaultDefaultClientScopes": ["basic"], "defaultOptionalClientScopes": [],
         "clientScopes": [
             # Explicit scope imports replace the provider's stock scope list.
@@ -208,6 +257,7 @@ def realm() -> dict:
         "clients": [
             browser_client("workstream-cli-login", "http://127.0.0.1:17843/callback", "workstream-api-audience"),
             browser_client("workstream-mcp-proof", "http://127.0.0.1:17844/callback", "workstream-mcp-audience"),
+            device_cli_client(),
             swagger_client(), direct_api_client(), exchange, api,
         ],
         "clientProfiles": profiles, "clientPolicies": policies,

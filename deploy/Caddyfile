@@ -38,8 +38,25 @@
 	@registration path /realms/flow/clients-registrations* /realms/master/clients-registrations*
 	@administration path /admin /admin/*
 	@identity path /realms/flow /realms/flow/* /realms/master /realms/master/* /resources/*
+	@portable path /.well-known/openid-configuration /.well-known/jwks.json /v1/*
 	route {
 		respond @registration 404
+		handle @portable {
+			request_body {
+				max_size 64KiB
+			}
+			reverse_proxy http://127.0.0.1:18080 {
+				header_up X-Forwarded-For {remote_host}
+				header_up -X-Real-IP
+				header_up -Forwarded
+				header_up X-Forwarded-Host {host}
+				header_up X-Forwarded-Proto {scheme}
+				transport http {
+					dial_timeout 5s
+					response_header_timeout 15s
+				}
+			}
+		}
 		handle @administration {
 			request_body {
 				max_size 1MiB
