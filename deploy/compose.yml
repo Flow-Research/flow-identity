@@ -97,6 +97,49 @@ services:
       retries: 12
       start_period: 180s
 
+  issuer:
+    image: ${FLOW_IDENTITY_ISSUER_IMAGE:?set the digest-qualified Rust issuer image}
+    pull_policy: always
+    restart: on-failure:5
+    init: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+    user: "10002:10002"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 256m
+    memswap_limit: 256m
+    cpus: 0.5
+    pids_limit: 64
+    stop_grace_period: 30s
+    environment:
+      FLOW_ISSUER_LISTEN_ADDR: 0.0.0.0:18080
+      FLOW_ISSUER_URL: https://${FLOW_IDENTITY_HOSTNAME:?set the canonical identity hostname}
+      FLOW_ISSUER_DATABASE_URL_FILE: /run/issuer/database-url
+      FLOW_ISSUER_KEK_FILE: /run/issuer/kek
+      FLOW_ISSUER_KEYCLOAK_ISSUER: https://${FLOW_IDENTITY_HOSTNAME}/realms/flow
+      FLOW_ISSUER_KEYCLOAK_JWKS_URL: https://keycloak:8443/realms/flow/protocol/openid-connect/certs
+      FLOW_ISSUER_KEYCLOAK_CA_CERT_FILE: /run/issuer/keycloak-ca.pem
+      FLOW_ISSUER_TOKEN_TTL_SECONDS: "300"
+      FLOW_ISSUER_ALLOWED_AUDIENCES: workstream-api,garden,harnessy,jarvis
+    volumes:
+      - type: bind
+        source: ${FLOW_ISSUER_DATABASE_URL_FILE:?set the issuer database URL file}
+        target: /run/issuer/database-url
+        read_only: true
+      - type: bind
+        source: ${FLOW_ISSUER_KEK_FILE:?set the issuer KEK file}
+        target: /run/issuer/kek
+        read_only: true
+      - type: bind
+        source: ${FLOW_IDENTITY_TLS_CERT_FILE:?set the Keycloak upstream cert file}
+        target: /run/issuer/keycloak-ca.pem
+        read_only: true
+    ports:
+      - "127.0.0.1:18080:18080"
+
 secrets:
   postgres_password:
     file: ${FLOW_IDENTITY_POSTGRES_PASSWORD_FILE:?set the private PostgreSQL password file}

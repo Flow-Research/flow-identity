@@ -12,7 +12,7 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
@@ -20,7 +20,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Run configuration and deployment helper tests
+      - name: Run Keycloak configuration and deployment helper tests
         run: python3 -m unittest discover -s tests -p 'test_*.py' -v
+      - name: Run Rust Flow Identity Issuer tests
+        working-directory: issuer
+        run: cargo test --all-targets
       - name: Build pinned Keycloak image and run Java SPI proof
         run: docker build --file keycloak/Dockerfile --tag flow-identity-keycloak:test .
+      - name: Build Rust Flow Identity Issuer image
+        run: docker build --file issuer/Dockerfile --tag flow-identity-issuer:test .
