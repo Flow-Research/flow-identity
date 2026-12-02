@@ -1,0 +1,66 @@
+# Public ingress for Flow Identity (https://identity.flowresearch.tech).
+# Keep upstream listeners loopback-only.
+{
+	admin off
+	log {
+		exclude http.log.error
+	}
+	servers {
+		timeouts {
+			read_header 10s
+			read_body 60s
+			write 60s
+			idle 30s
+		}
+		max_header_size 16KB
+	}
+}
+
+(issuer_transport) {
+	header_up X-Forwarded-For {remote_host}
+	header_up -X-Real-IP
+	header_up -Forwarded
+	header_up X-Forwarded-Host {host}
+	header_up X-Forwarded-Proto {scheme}
+	header_up X-Forwarded-Port {args[0]}
+	transport http {
+		tls_server_name {$FLOW_IDENTITY_HOSTNAME}
+		tls_trust_pool file {$FLOW_IDENTITY_UPSTREAM_CERT}
+		dial_timeout 5s
+		response_header_timeout 30s
+		max_conns_per_host 16
+		keepalive off
+	}
+}
+
+{$FLOW_IDENTITY_HOSTNAME} {
+	header Cache-Control no-store
+	@registration path /realms/flow/clients-registrations* /realms/master/clients-registrations*
+	@administration path /admin /admin/*
+	@identity path /realms/flow /realms/flow/* /realms/master /realms/master/* /resources/*
+	route {
+		respond @registration 404
+		handle @administration {
+			request_body {
+				max_size 1MiB
+			}
+			reverse_proxy https://127.0.0.1:18443 {
+				import issuer_transport 443
+			}
+		}
+		handle @identity {
+			request_body {
+				max_size 64KiB
+			}
+			reverse_proxy https://127.0.0.1:18443 {
+				import issuer_transport 443
+			}
+		}
+		respond 404
+	}
+}
+
+# A valid TLS SNI with a substituted HTTP Host must not route to an upstream.
+:443 {
+	respond 404
+}
