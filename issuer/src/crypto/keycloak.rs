@@ -4,6 +4,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
 use jsonwebtoken::jwk::JwkSet;
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
@@ -239,5 +241,44 @@ impl KeycloakVerifier {
             .await
             .map_err(|_| AppError::UpstreamUnavailable("invalid Keycloak token JSON".into()))?;
         Ok((status, body))
+    }
+
+    /// Verify a confidential OAuth2 client's HTTP Basic credentials against Keycloak's
+    /// token introspection endpoint (returns the verified `client_id` on HTTP 200).
+    pub async fn verify_confidential_client(&self, basic_auth_header: &str) -> Result<String, AppError> {
+        let encoded = basic_auth_header
+            .strip_prefix("Basic ")
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| AppError::Unauthorized("Basic client authentication required".into()))?;
+        let decoded = BASE64_STANDARD
+            .decode(encoded)
+            .map_err(|_| AppError::Unauthorized("invalid Basic authentication encoding".into()))?;
+        let creds = String::from_utf8(decoded)
+            .map_err(|_| AppError::Unauthorized("invalid Basic authentication UTF-8".into()))?;
+        let (client_id, client_secret) = creds
+            .split_once(':')
+            .ok_or_else(|| AppError::Unauthorized("malformed Basic credentials".into()))?;
+        if client_id.is_empty() || client_secret.is_empty() {
+            return Err(AppError::Unauthorized("empty client credentials".into()));
+        }
+
+        let url = format!("{}/protocol/openid-connect/token/introspect", self.issuer);
+        let resp = self
+            .http
+            .post(&url)
+            .header(reqwest::header::AUTHORIZATION, basic_auth_header)
+            .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body("token=client-auth-check")
+            .send()
+            .await
+            .map_err(|e| AppError::UpstreamUnavailable(format!("Keycloak client auth failed: {e}")))?;
+        if resp.status().as_u16() == 200 {
+            Ok(client_id.to_string())
+        } else if resp.status().as_u16() == 401 || resp.status().as_u16() == 400 {
+            Err(AppError::Unauthorized("invalid confidential client credentials".into()))
+        } else {
+            Err(AppError::UpstreamUnavailable("Keycloak client authentication unavailable".into()))
+        }
     }
 }
