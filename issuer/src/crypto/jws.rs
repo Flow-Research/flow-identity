@@ -19,7 +19,7 @@ pub struct FlowAccessTokenClaims {
     pub iss: String,
     pub sub: String,
     pub subject_kind: String,
-    pub aud: String,
+    pub aud: Value,
     pub jti: String,
     pub azp: String,
     pub typ: String,

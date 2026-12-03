@@ -15,17 +15,25 @@ use crate::error::AppError;
 pub struct VerifiedKeycloakUser {
     pub issuer: String,
     pub sub: String,
+    pub aud: Option<serde_json::Value>,
+    pub azp: Option<String>,
     pub email: Option<String>,
     pub email_verified: bool,
     pub name: Option<String>,
     pub subject_kind: String,
     pub scopes: Vec<String>,
+    pub iat: i64,
+    pub exp: i64,
 }
 
 #[derive(Debug, Deserialize)]
 struct KeycloakClaims {
     iss: String,
     sub: String,
+    #[serde(default)]
+    aud: Option<serde_json::Value>,
+    #[serde(default)]
+    azp: Option<String>,
     #[serde(default)]
     email: Option<String>,
     #[serde(default)]
@@ -36,6 +44,10 @@ struct KeycloakClaims {
     subject_kind: Option<String>,
     #[serde(default)]
     scope: Option<String>,
+    #[serde(default)]
+    iat: i64,
+    #[serde(default)]
+    exp: i64,
 }
 
 struct CachedKeys {
@@ -190,11 +202,42 @@ impl KeycloakVerifier {
         Ok(VerifiedKeycloakUser {
             issuer: claims.iss,
             sub: claims.sub,
+            aud: claims.aud,
+            azp: claims.azp,
             email: claims.email,
             email_verified: claims.email_verified.unwrap_or(false),
             name: claims.name,
             subject_kind: claims.subject_kind.unwrap_or_else(|| "human".to_string()),
             scopes,
+            iat: claims.iat,
+            exp: claims.exp,
         })
+    }
+
+    /// Proxy a standard OAuth2 form-encoded token request to Keycloak's token endpoint.
+    pub async fn proxy_token_endpoint(
+        &self,
+        form_body: Vec<u8>,
+        basic_auth_header: Option<&str>,
+    ) -> Result<(u16, serde_json::Value), AppError> {
+        let url = format!("{}/protocol/openid-connect/token", self.issuer);
+        let mut req = self
+            .http
+            .post(&url)
+            .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(form_body);
+        if let Some(auth) = basic_auth_header {
+            req = req.header(reqwest::header::AUTHORIZATION, auth);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| AppError::UpstreamUnavailable(format!("Keycloak token proxy failed: {e}")))?;
+        let status = resp.status().as_u16();
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|_| AppError::UpstreamUnavailable("invalid Keycloak token JSON".into()))?;
+        Ok((status, body))
     }
 }

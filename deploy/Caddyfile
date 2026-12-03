@@ -38,7 +38,7 @@
 	@registration path /realms/flow/clients-registrations* /realms/master/clients-registrations*
 	@administration path /admin /admin/*
 	@identity path /realms/flow /realms/flow/* /realms/master /realms/master/* /resources/*
-	@portable path /.well-known/openid-configuration /.well-known/jwks.json /v1/*
+	@portable path /.well-known/openid-configuration /.well-known/jwks.json /protocol/openid-connect/certs /protocol/openid-connect/token /v1/*
 	route {
 		respond @registration 404
 		handle @portable {
