@@ -1,8 +1,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
@@ -35,6 +37,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/health/ready", get(health_ready))
         .route("/.well-known/openid-configuration", get(openid_configuration))
         .route("/.well-known/jwks.json", get(jwks))
+        .route("/protocol/openid-connect/certs", get(jwks))
+        .route("/protocol/openid-connect/token", post(exchange_token))
         .route("/v1/subjects/resolve", post(resolve_subject))
         .route("/v1/subjects", post(create_subject))
         .route("/v1/subjects/me", get(get_me))
@@ -93,8 +97,11 @@ async fn openid_configuration(State(state): State<Arc<AppState>>) -> Json<Value>
         "authorization_endpoint": format!("{kc}/protocol/openid-connect/auth"),
         "device_authorization_endpoint": format!("{kc}/protocol/openid-connect/auth/device"),
         "end_session_endpoint": format!("{kc}/protocol/openid-connect/logout"),
+        "revocation_endpoint": format!("{kc}/protocol/openid-connect/revoke"),
         "response_types_supported": ["code"],
         "grant_types_supported": [
+            "authorization_code",
+            "refresh_token",
             "urn:ietf:params:oauth:grant-type:token-exchange",
             "urn:ietf:params:oauth:grant-type:jwt-bearer",
             "urn:ietf:params:oauth:grant-type:device_code"
@@ -447,11 +454,17 @@ async fn list_attestations(
 #[derive(Deserialize)]
 struct TokenExchangeRequest {
     grant_type: String,
-    audience: String,
+    #[serde(default)]
+    audience: Option<String>,
+    #[serde(default)]
     scope: Option<String>,
+    #[serde(default)]
     client_id: Option<String>,
+    #[serde(default)]
     subject_token: Option<String>,
+    #[serde(default)]
     client_assertion: Option<String>,
+    #[serde(default)]
     delegation_id: Option<String>,
 }
 
@@ -466,14 +479,111 @@ struct TokenExchangeResponse {
 
 async fn exchange_token(
     State(state): State<Arc<AppState>>,
-    Json(body): Json<TokenExchangeRequest>,
-) -> Result<Json<TokenExchangeResponse>, AppError> {
-    if !state.config.allowed_audiences.contains(&body.audience) {
-        return Err(AppError::BadRequest("requested audience is not allowed".into()));
-    }
+    headers: HeaderMap,
+    raw_body: Bytes,
+) -> Result<Response, AppError> {
+    let content_type = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json");
+    let is_form = content_type.starts_with("application/x-www-form-urlencoded");
+    let body: TokenExchangeRequest = if is_form {
+        serde_urlencoded::from_bytes(&raw_body)
+            .map_err(|_| AppError::BadRequest("invalid form-encoded token request".into()))?
+    } else {
+        serde_json::from_slice(&raw_body)
+            .map_err(|_| AppError::BadRequest("invalid JSON token request".into()))?
+    };
+
     let now = Utc::now().timestamp();
     let exp = now + state.config.token_ttl_seconds;
-    let client_id = body.client_id.unwrap_or_else(|| "flow-cli".to_string());
+    let client_id = body.client_id.clone().unwrap_or_else(|| "flow-cli".to_string());
+
+    // Standard OAuth2 grants proxied through Keycloak and re-signed as Flow EdDSA portable-subject JWTs.
+    if matches!(
+        body.grant_type.as_str(),
+        "authorization_code"
+            | "refresh_token"
+            | "urn:ietf:params:oauth:grant-type:device_code"
+            | "password"
+    ) {
+        let form_bytes = if is_form {
+            raw_body.to_vec()
+        } else {
+            return Err(AppError::BadRequest(
+                "OAuth2 authorization_code/refresh_token/device_code/password grants require application/x-www-form-urlencoded".into(),
+            ));
+        };
+        let basic_auth = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok());
+        let (status, mut kc_resp) = state
+            .keycloak
+            .proxy_token_endpoint(form_bytes, basic_auth)
+            .await?;
+        if status != 200 {
+            let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+            return Ok((code, Json(kc_resp)).into_response());
+        }
+        let kc_access = kc_resp
+            .get("access_token")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AppError::UpstreamUnavailable("Keycloak response missing access_token".into()))?;
+        let kc = state.keycloak.verify(kc_access).await?;
+        let (subject, _) = store::resolve_or_create_keycloak_subject(
+            &state.pool,
+            &kc.issuer,
+            &kc.sub,
+            &kc.subject_kind,
+        )
+        .await?;
+        let aud = kc
+            .aud
+            .clone()
+            .unwrap_or_else(|| Value::String("workstream-api".to_string()));
+        let azp = kc.azp.clone().unwrap_or_else(|| client_id.clone());
+        let scope = if kc.scopes.is_empty() {
+            "openid workstream:access".to_string()
+        } else {
+            kc.scopes.join(" ")
+        };
+        let ttl = (kc.exp - kc.iat).clamp(30, state.config.token_ttl_seconds);
+        let claims = FlowAccessTokenClaims {
+            iss: state.config.issuer_url.clone(),
+            sub: subject.wire_id(),
+            subject_kind: subject.subject_type.clone(),
+            aud,
+            jti: format_id("tok", new_uuid()),
+            azp,
+            typ: "Bearer".to_string(),
+            scope: scope.clone(),
+            email: kc.email,
+            email_verified: Some(kc.email_verified),
+            name: kc.name,
+            space_id: None,
+            delegation_id: None,
+            act: None,
+            iat: now,
+            exp: now + ttl,
+        };
+        let flow_jwt = sign_flow_jwt(&state.signing_key, &claims)?;
+        if let Some(obj) = kc_resp.as_object_mut() {
+            obj.insert("access_token".into(), Value::String(flow_jwt));
+            obj.insert("token_type".into(), Value::String("Bearer".into()));
+            obj.insert("expires_in".into(), Value::Number(ttl.into()));
+            obj.insert("scope".into(), Value::String(scope));
+            obj.insert("subject_id".into(), Value::String(subject.wire_id()));
+        }
+        return Ok((StatusCode::OK, Json(kc_resp)).into_response());
+    }
+
+    let audience = body
+        .audience
+        .clone()
+        .ok_or_else(|| AppError::BadRequest("audience is required".into()))?;
+    if !state.config.allowed_audiences.contains(&audience) {
+        return Err(AppError::BadRequest("requested audience is not allowed".into()));
+    }
 
     match body.grant_type.as_str() {
         "urn:ietf:params:oauth:grant-type:token-exchange" => {
@@ -503,7 +613,7 @@ async fn exchange_token(
                 iss: state.config.issuer_url.clone(),
                 sub: subject.wire_id(),
                 subject_kind: subject.subject_type.clone(),
-                aud: body.audience,
+                aud: Value::String(audience),
                 jti: format_id("tok", new_uuid()),
                 azp: client_id,
                 typ: "Bearer".to_string(),
@@ -524,7 +634,8 @@ async fn exchange_token(
                 expires_in: state.config.token_ttl_seconds,
                 scope,
                 subject_id: subject.wire_id(),
-            }))
+            })
+            .into_response())
         }
         "urn:ietf:params:oauth:grant-type:jwt-bearer" => {
             let assertion = body
@@ -585,7 +696,7 @@ async fn exchange_token(
                 let del_scopes: Vec<String> = del_row.try_get("scopes")?;
                 let del_exp: Option<DateTime<Utc>> = del_row.try_get("expires_at")?;
 
-                if del_status != "active" || del_to != asserting_subject.id || del_aud != body.audience {
+                if del_status != "active" || del_to != asserting_subject.id || del_aud != audience {
                     return Err(AppError::Forbidden("delegation is inactive or mismatched".into()));
                 }
                 if let Some(expires) = del_exp {
@@ -617,7 +728,7 @@ async fn exchange_token(
                     iss: state.config.issuer_url.clone(),
                     sub: accountable.wire_id(),
                     subject_kind: accountable.subject_type.clone(),
-                    aud: body.audience,
+                    aud: Value::String(audience),
                     jti: format_id("tok", new_uuid()),
                     azp: client_id,
                     typ: "Bearer".to_string(),
@@ -641,7 +752,8 @@ async fn exchange_token(
                     expires_in: state.config.token_ttl_seconds,
                     scope: scope_str,
                     subject_id: accountable.wire_id(),
-                }));
+                })
+                .into_response());
             }
 
             // Direct local-key subject token (no delegation).
@@ -653,7 +765,7 @@ async fn exchange_token(
                 iss: state.config.issuer_url.clone(),
                 sub: asserting_subject.wire_id(),
                 subject_kind: asserting_subject.subject_type.clone(),
-                aud: body.audience,
+                aud: Value::String(audience),
                 jti: format_id("tok", new_uuid()),
                 azp: client_id,
                 typ: "Bearer".to_string(),
@@ -674,7 +786,8 @@ async fn exchange_token(
                 expires_in: state.config.token_ttl_seconds,
                 scope,
                 subject_id: asserting_subject.wire_id(),
-            }))
+            })
+            .into_response())
         }
         _ => Err(AppError::BadRequest("unsupported grant_type".into())),
     }
