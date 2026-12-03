@@ -15,8 +15,9 @@ use uuid::Uuid;
 
 use crate::config::Config;
 use crate::crypto::jws::{
-    parse_unverified_assertion_header, sign_flow_jwt, verify_detached_ed25519_proof,
-    verify_ed25519_assertion, ActorClaim, FlowAccessTokenClaims,
+    parse_unverified_assertion_header, peek_jwt_alg_and_kid, sign_flow_jwt,
+    verify_detached_ed25519_proof, verify_ed25519_assertion, verify_flow_jwt, ActorClaim,
+    FlowAccessTokenClaims,
 };
 use crate::crypto::keycloak::{KeycloakVerifier, VerifiedKeycloakUser};
 use crate::crypto::keys::{published_jwks, ActiveSigningKey};
@@ -36,6 +37,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health/ready", get(health_ready))
         .route("/.well-known/openid-configuration", get(openid_configuration))
+        .route("/.well-known/oauth-authorization-server", get(openid_configuration))
         .route("/.well-known/jwks.json", get(jwks))
         .route("/protocol/openid-connect/certs", get(jwks))
         .route("/protocol/openid-connect/token", post(exchange_token))
@@ -108,7 +110,17 @@ async fn openid_configuration(State(state): State<Arc<AppState>>) -> Json<Value>
         ],
         "subject_types_supported": ["public", "pairwise"],
         "id_token_signing_alg_values_supported": ["EdDSA"],
-        "code_challenge_methods_supported": ["S256"]
+        "code_challenge_methods_supported": ["S256"],
+        "token_endpoint_auth_methods_supported": ["none", "client_secret_basic", "client_secret_post"],
+        "scopes_supported": [
+            "openid",
+            "profile",
+            "email",
+            "offline_access",
+            "workstream:access",
+            "workstream-api-audience",
+            "workstream-mcp-audience"
+        ]
     }))
 }
 
@@ -468,9 +480,12 @@ struct TokenExchangeRequest {
     delegation_id: Option<String>,
 }
 
+const ACCESS_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
+
 #[derive(Serialize)]
 struct TokenExchangeResponse {
     access_token: String,
+    issued_token_type: &'static str,
     token_type: &'static str,
     expires_in: i64,
     scope: String,
@@ -591,6 +606,99 @@ async fn exchange_token(
                 .subject_token
                 .as_deref()
                 .ok_or_else(|| AppError::BadRequest("subject_token is required".into()))?;
+            let (alg, kid) = peek_jwt_alg_and_kid(raw_token)?;
+            if alg == "EdDSA" {
+                // Confidential client RFC 8693 exchange of a Flow-issued EdDSA access token
+                // (e.g., workstream-mcp exchanging an MCP user token for a short-lived API token).
+                let basic_auth = headers
+                    .get(axum::http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| {
+                        AppError::Unauthorized("Basic client authentication required for Flow token exchange".into())
+                    })?;
+                let verified_client_id = state.keycloak.verify_confidential_client(basic_auth).await?;
+
+                let key_row = sqlx::query(
+                    "SELECT public_jwk FROM signing_keys WHERE kid = $1 AND status IN ('active', 'verify_only')",
+                )
+                .bind(&kid)
+                .fetch_optional(&state.pool)
+                .await?
+                .ok_or_else(|| AppError::Unauthorized("unknown Flow signing key".into()))?;
+                let public_jwk: Value = key_row.try_get("public_jwk")?;
+
+                let subject_claims =
+                    verify_flow_jwt(raw_token, &state.config.issuer_url, &public_jwk)?;
+                let aud_matches = match &subject_claims.aud {
+                    Value::String(s) => s == &verified_client_id,
+                    Value::Array(arr) => arr
+                        .iter()
+                        .any(|v| v.as_str() == Some(verified_client_id.as_str())),
+                    _ => false,
+                };
+                if !aud_matches {
+                    return Err(AppError::Forbidden(
+                        "subject_token audience does not authorize this client".into(),
+                    ));
+                }
+
+                let subject_uuid = parse_id("sub", &subject_claims.sub)?;
+                let canonical = store::resolve_canonical_subject(&state.pool, subject_uuid).await?;
+                if canonical.status != "active" {
+                    return Err(AppError::Forbidden("subject is not active".into()));
+                }
+
+                let subject_scopes: HashSet<&str> =
+                    subject_claims.scope.split_whitespace().collect();
+                let granted_scope = match body.scope.as_deref() {
+                    Some(req_scope) if !req_scope.trim().is_empty() => {
+                        let req: Vec<&str> = req_scope.split_whitespace().collect();
+                        if !req.iter().all(|s| subject_scopes.contains(s)) {
+                            return Err(AppError::Forbidden(
+                                "requested scope exceeds subject_token scope".into(),
+                            ));
+                        }
+                        req.join(" ")
+                    }
+                    _ => subject_claims.scope.clone(),
+                };
+
+                let exchanged_exp = (now + 120).min(subject_claims.exp);
+                if exchanged_exp <= now {
+                    return Err(AppError::Unauthorized("subject_token has expired".into()));
+                }
+                let ttl = exchanged_exp - now;
+
+                let claims = FlowAccessTokenClaims {
+                    iss: state.config.issuer_url.clone(),
+                    sub: canonical.wire_id(),
+                    subject_kind: canonical.subject_type.clone(),
+                    aud: Value::String(audience),
+                    jti: format_id("tok", new_uuid()),
+                    azp: verified_client_id,
+                    typ: "Bearer".to_string(),
+                    scope: granted_scope.clone(),
+                    email: subject_claims.email,
+                    email_verified: subject_claims.email_verified,
+                    name: subject_claims.name,
+                    space_id: subject_claims.space_id,
+                    delegation_id: subject_claims.delegation_id,
+                    act: subject_claims.act,
+                    iat: now,
+                    exp: exchanged_exp,
+                };
+                let jwt = sign_flow_jwt(&state.signing_key, &claims)?;
+                return Ok(Json(TokenExchangeResponse {
+                    access_token: jwt,
+                    issued_token_type: ACCESS_TOKEN_TYPE,
+                    token_type: "Bearer",
+                    expires_in: ttl,
+                    scope: granted_scope,
+                    subject_id: canonical.wire_id(),
+                })
+                .into_response());
+            }
+
             let kc = state.keycloak.verify(raw_token).await?;
             let (subject, _) = store::resolve_or_create_keycloak_subject(
                 &state.pool,
@@ -630,6 +738,7 @@ async fn exchange_token(
             let jwt = sign_flow_jwt(&state.signing_key, &claims)?;
             Ok(Json(TokenExchangeResponse {
                 access_token: jwt,
+                issued_token_type: ACCESS_TOKEN_TYPE,
                 token_type: "Bearer",
                 expires_in: state.config.token_ttl_seconds,
                 scope,
@@ -748,6 +857,7 @@ async fn exchange_token(
                 let jwt = sign_flow_jwt(&state.signing_key, &claims)?;
                 return Ok(Json(TokenExchangeResponse {
                     access_token: jwt,
+                    issued_token_type: ACCESS_TOKEN_TYPE,
                     token_type: "Bearer",
                     expires_in: state.config.token_ttl_seconds,
                     scope: scope_str,
@@ -782,6 +892,7 @@ async fn exchange_token(
             let jwt = sign_flow_jwt(&state.signing_key, &claims)?;
             Ok(Json(TokenExchangeResponse {
                 access_token: jwt,
+                issued_token_type: ACCESS_TOKEN_TYPE,
                 token_type: "Bearer",
                 expires_in: state.config.token_ttl_seconds,
                 scope,

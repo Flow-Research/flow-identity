@@ -180,6 +180,68 @@ pub fn verify_ed25519_assertion(
     })
 }
 
+pub fn peek_jwt_alg_and_kid(token: &str) -> Result<(String, String), AppError> {
+    if token.len() > 16_384 || !token.is_ascii() {
+        return Err(AppError::Unauthorized("invalid token".into()));
+    }
+    let parts: Vec<&str> = token.split('.').collect();
+    if parts.len() != 3 {
+        return Err(AppError::Unauthorized("malformed JWT".into()));
+    }
+    let header_bytes = URL_SAFE_NO_PAD
+        .decode(parts[0])
+        .map_err(|_| AppError::Unauthorized("malformed JWT header".into()))?;
+    let header: UnverifiedHeader = serde_json::from_slice(&header_bytes)
+        .map_err(|_| AppError::Unauthorized("invalid JWT header JSON".into()))?;
+    if header.crit.is_some() || header.jku.is_some() || header.jwk.is_some() {
+        return Err(AppError::Unauthorized("unsupported JWT header".into()));
+    }
+    let kid = header
+        .kid
+        .filter(|k| !k.is_empty() && k.len() <= 128)
+        .ok_or_else(|| AppError::Unauthorized("missing JWT kid".into()))?;
+    Ok((header.alg, kid))
+}
+
+pub fn verify_flow_jwt(
+    token: &str,
+    expected_issuer: &str,
+    jwk: &Value,
+) -> Result<FlowAccessTokenClaims, AppError> {
+    let (alg, _kid) = peek_jwt_alg_and_kid(token)?;
+    if alg != "EdDSA" {
+        return Err(AppError::Unauthorized("Flow token must use EdDSA".into()));
+    }
+    let parts: Vec<&str> = token.split('.').collect();
+    let signing_input = format!("{}.{}", parts[0], parts[1]);
+    let sig_bytes = URL_SAFE_NO_PAD
+        .decode(parts[2])
+        .map_err(|_| AppError::Unauthorized("invalid token signature encoding".into()))?;
+    let sig_arr: [u8; 64] = sig_bytes
+        .try_into()
+        .map_err(|_| AppError::Unauthorized("invalid Ed25519 signature length".into()))?;
+    let signature = Signature::from_bytes(&sig_arr);
+    let vk = verifying_key_from_jwk(jwk)
+        .map_err(|_| AppError::Unauthorized("invalid issuer public key".into()))?;
+    vk.verify(signing_input.as_bytes(), &signature)
+        .map_err(|_| AppError::Unauthorized("Flow token signature verification failed".into()))?;
+
+    let payload_bytes = URL_SAFE_NO_PAD
+        .decode(parts[1])
+        .map_err(|_| AppError::Unauthorized("invalid token payload encoding".into()))?;
+    let claims: FlowAccessTokenClaims = serde_json::from_slice(&payload_bytes)
+        .map_err(|_| AppError::Unauthorized("invalid Flow token claims".into()))?;
+
+    let now = Utc::now().timestamp();
+    if claims.iss != expected_issuer {
+        return Err(AppError::Unauthorized("Flow token issuer mismatch".into()));
+    }
+    if claims.exp <= now || claims.iat <= 0 || claims.iat > now + 30 || claims.exp <= claims.iat {
+        return Err(AppError::Unauthorized("Flow token is expired or invalid".into()));
+    }
+    Ok(claims)
+}
+
 pub fn verify_detached_ed25519_proof(jwk: &Value, message: &[u8], signature_b64url: &str) -> Result<(), AppError> {
     let vk = verifying_key_from_jwk(jwk)?;
     let sig_bytes = URL_SAFE_NO_PAD
